@@ -7,6 +7,7 @@ export class Visualizer {
     this.cache = { w: 0, h: 0, dpr: 0 };
     this._raf = null;
     this._analyser = null;
+    this._data = null;
   }
 
   start(analyser) {
@@ -69,7 +70,10 @@ export class Visualizer {
     c.scale(dpr, dpr);
 
     const bufferLen = this._analyser.frequencyBinCount;
-    const data = new Uint8Array(bufferLen);
+    if (!this._data || this._data.length !== bufferLen) {
+      this._data = new Uint8Array(bufferLen);
+    }
+    const data = this._data;
     this._analyser.getByteTimeDomainData(data);
 
     const bg = c.createLinearGradient(0, 0, 0, rect.height);

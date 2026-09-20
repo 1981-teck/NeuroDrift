@@ -1,7 +1,17 @@
 import { AUDIO } from '../config/constants.js';
 
 export class AudioEngine {
-  constructor() {
+  constructor({
+    AudioContextCtor = globalThis.AudioContext || globalThis.webkitAudioContext,
+    AudioWorkletNodeCtor = globalThis.AudioWorkletNode,
+    setTimeoutFn = (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeoutFn = (id) => globalThis.clearTimeout(id),
+  } = {}) {
+    this._AudioContextCtor = AudioContextCtor;
+    this._AudioWorkletNodeCtor = AudioWorkletNodeCtor;
+    this._setTimeout = setTimeoutFn;
+    this._clearTimeout = clearTimeoutFn;
+
     this.ctx = null;
 
     this.mainGain = null;   // master volume
@@ -11,13 +21,12 @@ export class AudioEngine {
     this.noiseGain = null;
 
     this.analyser = null;
-
     this.merger = null;
 
     this.oscLeft = null;
     this.oscRight = null;
 
-    this.noiseNode = null;      // AudioWorkletNode
+    this.noiseNode = null;  // AudioWorkletNode
     this.noiseFilter = null;
 
     this.isPlaying = false;
@@ -25,97 +34,127 @@ export class AudioEngine {
     this._carrierTone = 200;
     this._beatHz = 6.0;
     this._binaural = true;
-
-    // Keep headroom to avoid clipping.
-    this._baseToneLevel = 0.35;
-
-    // User-controlled tone (carrier/binaural) volume
     this._beatVolume = 0.35;
+
+    this._initialized = false;
+    this._initPromise = null;
+    this._startPromise = null;
+    this._lifecycleToken = 0;
+    this._pendingStop = null;
+    this._beatAutomation = null;
   }
 
   async ensureInit() {
-    if (this.ctx) return;
+    if (this._initialized) return;
+    if (this._initPromise) return this._initPromise;
 
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    this.ctx = new AudioContext();
-
-    // Best-effort: request stereo at the destination when supported.
+    this._initPromise = this._initialize();
     try {
-      this.ctx.destination.channelCount = 2;
-      this.ctx.destination.channelCountMode = 'explicit';
-      this.ctx.destination.channelInterpretation = 'speakers';
-    } catch (_) {}
+      await this._initPromise;
+    } finally {
+      this._initPromise = null;
+    }
+  }
 
-    // Load noise worklet
-    await this.ctx.audioWorklet.addModule(
-      new URL('./worklets/colored-noise-processor.js', import.meta.url)
-    );
-
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 2048;
-    this.analyser.smoothingTimeConstant = 0.85;
-
-    this.mainGain = this.ctx.createGain();
-    this.mainGain.gain.value = 0.33;
-
-    // Mix bus (tone + noise) -> master -> destination
-    this.mixBus = this.ctx.createGain();
-    this.mixBus.gain.value = 1.0;
-
-    // Keep pipeline explicitly stereo to reduce unintended downmix/crosstalk effects
-    for (const n of [this.mixBus, this.mainGain, this.toneGain, this.noiseGain].filter(Boolean)) {
-      try {
-        n.channelCount = 2;
-        n.channelCountMode = 'explicit';
-        n.channelInterpretation = 'speakers';
-      } catch (_) {}
+  async _initialize() {
+    if (!this._AudioContextCtor) {
+      throw new Error('Web Audio API is not supported by this browser.');
+    }
+    if (!this._AudioWorkletNodeCtor) {
+      throw new Error('AudioWorklet is not supported by this browser.');
     }
 
-    // IMPORTANT: analyser is a TAP (parallel), not in the audio path.
-    // This matches the v1 wiring and avoids any browser-specific channel policy surprises.
-    this.mixBus.connect(this.mainGain);
-    this.mainGain.connect(this.ctx.destination);
-    this.mainGain.connect(this.analyser);
+    const ctx = new this._AudioContextCtor();
+    this.ctx = ctx;
 
-    this.toneGain = this.ctx.createGain();
-    this.toneGain.gain.value = this._getTargetToneGain();
     try {
-      this.toneGain.channelCount = 2;
-      this.toneGain.channelCountMode = 'explicit';
-      this.toneGain.channelInterpretation = 'speakers';
-    } catch (_) {}
-    this.toneGain.connect(this.mixBus);
+      // Best-effort: request stereo at the destination when supported.
+      try {
+        ctx.destination.channelCount = 2;
+        ctx.destination.channelCountMode = 'explicit';
+        ctx.destination.channelInterpretation = 'speakers';
+      } catch (_) {}
 
-    this.noiseGain = this.ctx.createGain();
-    this.noiseGain.gain.value = 0.0;
+      await ctx.audioWorklet.addModule(
+        new URL('./worklets/colored-noise-processor.js', import.meta.url)
+      );
+
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 2048;
+      this.analyser.smoothingTimeConstant = 0.85;
+
+      this.mainGain = ctx.createGain();
+      this.mainGain.gain.value = 0.33;
+
+      this.mixBus = ctx.createGain();
+      this.mixBus.gain.value = 1.0;
+
+      this._configureStereoNode(this.mixBus);
+      this._configureStereoNode(this.mainGain);
+
+      // IMPORTANT: analyser is a parallel tap, not part of the audible path.
+      this.mixBus.connect(this.mainGain);
+      this.mainGain.connect(ctx.destination);
+      this.mainGain.connect(this.analyser);
+
+      this.toneGain = ctx.createGain();
+      this.toneGain.gain.value = this._getTargetToneGain();
+      this._configureStereoNode(this.toneGain);
+      this.toneGain.connect(this.mixBus);
+
+      this.noiseGain = ctx.createGain();
+      this.noiseGain.gain.value = 0.0;
+      this._configureStereoNode(this.noiseGain);
+      this.noiseGain.connect(this.mixBus);
+
+      this.merger = ctx.createChannelMerger(2);
+      this.merger.connect(this.toneGain);
+
+      this.noiseNode = new this._AudioWorkletNodeCtor(ctx, 'colored-noise', {
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+
+      this.noiseFilter = ctx.createBiquadFilter();
+      this.noiseFilter.type = 'lowpass';
+      this.noiseFilter.frequency.value = AUDIO.NOISE_LP_FREQ;
+      this.noiseFilter.Q.value = AUDIO.NOISE_LP_Q;
+
+      this.noiseNode.connect(this.noiseFilter);
+      this.noiseFilter.connect(this.noiseGain);
+
+      // Default: pink.
+      this.setNoiseColor(1.0, true);
+      this._initialized = true;
+    } catch (error) {
+      try { await ctx.close?.(); } catch (_) {}
+      this._resetGraphReferences();
+      throw error;
+    }
+  }
+
+  _configureStereoNode(node) {
+    if (!node) return;
     try {
-      this.noiseGain.channelCount = 2;
-      this.noiseGain.channelCountMode = 'explicit';
-      this.noiseGain.channelInterpretation = 'speakers';
+      node.channelCount = 2;
+      node.channelCountMode = 'explicit';
+      node.channelInterpretation = 'speakers';
     } catch (_) {}
-    this.noiseGain.connect(this.mixBus);
+  }
 
-    // Stereo merger for binaural routing
-    this.merger = this.ctx.createChannelMerger(2);
-    this.merger.connect(this.toneGain);
-
-    // Noise generator (continuous, no loop clicks)
-    this.noiseNode = new AudioWorkletNode(this.ctx, 'colored-noise', {
-      numberOfOutputs: 1,
-      outputChannelCount: [1],
-    });
-
-    // Optional comfort filter on noise
-    this.noiseFilter = this.ctx.createBiquadFilter();
-    this.noiseFilter.type = 'lowpass';
-    this.noiseFilter.frequency.value = AUDIO.NOISE_LP_FREQ;
-    this.noiseFilter.Q.value = AUDIO.NOISE_LP_Q;
-
-    this.noiseNode.connect(this.noiseFilter);
-    this.noiseFilter.connect(this.noiseGain);
-
-    // default: pink
-    this.setNoiseColor(1.0, true);
+  _resetGraphReferences() {
+    this.ctx = null;
+    this.mainGain = null;
+    this.mixBus = null;
+    this.toneGain = null;
+    this.noiseGain = null;
+    this.analyser = null;
+    this.merger = null;
+    this.oscLeft = null;
+    this.oscRight = null;
+    this.noiseNode = null;
+    this.noiseFilter = null;
+    this._initialized = false;
   }
 
   async resumeIfNeeded() {
@@ -127,52 +166,71 @@ export class AudioEngine {
     return this.analyser;
   }
 
-  async start({ master, noiseVol, noiseColor, carrierTone, beatHz, binaural, beatVol }) {
+  async start(options) {
+    if (this.isPlaying) return true;
+    if (this._startPromise) return this._startPromise;
+
+    const token = ++this._lifecycleToken;
+    this._startPromise = this._startInternal(options, token);
+
+    try {
+      return await this._startPromise;
+    } finally {
+      this._startPromise = null;
+    }
+  }
+
+  async _startInternal({ master, noiseVol, noiseColor, carrierTone, beatHz, binaural, beatVol }, token) {
     await this.resumeIfNeeded();
-    if (this.isPlaying) return;
+
+    // A stop request may have arrived while initialization/resume was pending.
+    if (token !== this._lifecycleToken) return false;
+    if (this.isPlaying) return true;
+
+    // If a previous session is still inside its fade-out cleanup window,
+    // terminate those old oscillators before creating the new pair.
+    this._finishPendingStopCleanup();
 
     this._carrierTone = Number(carrierTone);
     this._beatHz = Number(beatHz);
     this._binaural = Boolean(binaural);
     this._beatVolume = Math.min(1, Math.max(0, Number(beatVol)));
+    this._beatAutomation = null;
 
-    // Oscillators
     this.oscLeft = this.ctx.createOscillator();
     this.oscRight = this.ctx.createOscillator();
     this.oscLeft.type = 'sine';
     this.oscRight.type = 'sine';
 
-    // Routing + freq
     this._applyRouting(true);
     this._applyFrequencies(0.001, true);
 
     const now = this.ctx.currentTime;
 
-    // Master
     this.mainGain.gain.cancelScheduledValues(now);
     this.mainGain.gain.setValueAtTime(this.mainGain.gain.value, now);
     this.mainGain.gain.setTargetAtTime(Number(master), now, 0.05);
 
-    // Tone gain fade-in
     this.toneGain.gain.cancelScheduledValues(now);
     this.toneGain.gain.setValueAtTime(0, now);
     this.toneGain.gain.linearRampToValueAtTime(this._getTargetToneGain(), now + AUDIO.FADE_IN_TIME);
 
-    // Noise gain fade-in
     this.noiseGain.gain.cancelScheduledValues(now);
     this.noiseGain.gain.setValueAtTime(0, now);
     this.noiseGain.gain.linearRampToValueAtTime(Number(noiseVol), now + AUDIO.FADE_IN_TIME + 0.3);
 
-    // Noise color
     this.setNoiseColor(noiseColor, false);
 
     this.oscLeft.start();
     this.oscRight.start();
-
     this.isPlaying = true;
+    return true;
   }
 
   stop() {
+    // Invalidate a start that may still be awaiting initialization/resume.
+    this._lifecycleToken += 1;
+
     if (!this.isPlaying || !this.ctx) return;
 
     const now = this.ctx.currentTime;
@@ -184,26 +242,50 @@ export class AudioEngine {
       this.noiseGain.gain.setTargetAtTime(0, now, AUDIO.FADE_OUT_TIME);
     } catch (_) {}
 
+    this._beatHz = this.getCurrentBeatFrequency();
+    this._beatAutomation = null;
     this.isPlaying = false;
 
-    // cleanup oscillators after fade
-    window.setTimeout(() => {
-      this._cleanupOscillators();
-      // suspend context to save CPU
+    // Detach the active references immediately. The delayed callback owns only
+    // this old pair, so a fast restart cannot accidentally stop the new pair.
+    const nodes = { left: this.oscLeft, right: this.oscRight };
+    this.oscLeft = null;
+    this.oscRight = null;
+
+    this._scheduleStopCleanup(nodes);
+  }
+
+  _scheduleStopCleanup(nodes) {
+    this._finishPendingStopCleanup();
+
+    const pending = { nodes, timer: null };
+    pending.timer = this._setTimeout(() => {
+      this._cleanupOscillatorPair(pending.nodes);
+      if (this._pendingStop === pending) this._pendingStop = null;
+
       if (!this.isPlaying && this.ctx && this.ctx.state === 'running') {
         this.ctx.suspend().catch(() => {});
       }
     }, Math.floor(AUDIO.FADE_OUT_TIME * 1000 + 250));
+
+    this._pendingStop = pending;
   }
 
-  _cleanupOscillators() {
+  _finishPendingStopCleanup() {
+    if (!this._pendingStop) return;
+    this._clearTimeout(this._pendingStop.timer);
+    this._cleanupOscillatorPair(this._pendingStop.nodes);
+    this._pendingStop = null;
+  }
+
+  _cleanupOscillatorPair({ left, right } = {}) {
     const safeStopDisconnect = (node) => {
       if (!node) return;
       try { node.stop?.(); } catch (_) {}
       try { node.disconnect?.(); } catch (_) {}
     };
-    safeStopDisconnect(this.oscLeft);  this.oscLeft = null;
-    safeStopDisconnect(this.oscRight); this.oscRight = null;
+    safeStopDisconnect(left);
+    safeStopDisconnect(right);
   }
 
   setMasterVolume(v) {
@@ -229,8 +311,9 @@ export class AudioEngine {
     if (!this.noiseNode || !this.ctx) return;
     const c = Math.min(1, Math.max(0, Number(color)));
     const param = this.noiseNode.parameters.get('color');
-    const now = this.ctx.currentTime;
+    if (!param) return;
 
+    const now = this.ctx.currentTime;
     if (immediate) {
       param.cancelScheduledValues(now);
       param.setValueAtTime(c, now);
@@ -240,60 +323,99 @@ export class AudioEngine {
   }
 
   setCarrierTone(hz) {
+    this.cancelBeatRamp();
     this._carrierTone = Number(hz);
     this._applyFrequencies(0.15);
   }
 
   setBeatFrequency(hz) {
+    this.cancelBeatRamp();
     this._beatHz = Number(hz);
     this._applyFrequencies(0.15);
   }
 
   setBinauralMode(enabled) {
+    this.cancelBeatRamp();
     this._binaural = Boolean(enabled);
+
     if (this.toneGain && this.ctx) {
       const now = this.ctx.currentTime;
       this.toneGain.gain.setTargetAtTime(this._getTargetToneGain(), now, 0.1);
     }
+
     this._applyRouting(false);
-    // When binaural is off, we force both oscillators to the same carrier frequency (no beat).
     this._applyFrequencies(0.15);
   }
 
+  getCurrentBeatFrequency() {
+    if (!this._beatAutomation || !this.ctx) return this._beatHz;
+
+    const { startTime, endTime, startBeat, targetBeat } = this._beatAutomation;
+    const now = this.ctx.currentTime;
+
+    if (now <= startTime) return startBeat;
+    if (now >= endTime) return targetBeat;
+
+    const progress = (now - startTime) / (endTime - startTime);
+    return startBeat + ((targetBeat - startBeat) * progress);
+  }
+
+  cancelBeatRamp() {
+    const currentBeat = this.getCurrentBeatFrequency();
+    this._beatAutomation = null;
+    this._beatHz = currentBeat;
+
+    if (!this.ctx || !this.oscLeft || !this.oscRight) return currentBeat;
+
+    const now = this.ctx.currentTime;
+    const { leftHz, rightHz } = this._frequencyPair(currentBeat);
+
+    for (const [param, value] of [
+      [this.oscLeft.frequency, leftHz],
+      [this.oscRight.frequency, rightHz],
+    ]) {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(value, now);
+    }
+
+    return currentBeat;
+  }
+
   rampBeatTo(targetHz, durationSeconds) {
-    if (!this.ctx || !this.oscRight || !this.oscLeft) return;
+    if (!this.ctx || !this.oscRight || !this.oscLeft || !this.isPlaying) return false;
 
     const target = Number(targetHz);
     const duration = Number(durationSeconds);
-    if (!Number.isFinite(target) || !Number.isFinite(duration) || duration <= 0) return;
+    if (!Number.isFinite(target) || !Number.isFinite(duration) || duration <= 0) return false;
 
-    this._beatHz = target;
-
+    const startBeat = this.cancelBeatRamp();
     const now = this.ctx.currentTime;
-    const carrier = this._carrierTone;
-
-    // If binaural is off, keep both oscillators on carrier (no beat).
-    const effectiveBeat = this._binaural ? target : 0;
-
-    // Symmetric binaural pair around carrier:
-    // L = carrier - beat/2, R = carrier + beat/2
-    const half = effectiveBeat * 0.5;
-    const leftTarget = Math.max(0.1, carrier - half);
-    const rightTarget = Math.max(0.1, carrier + half);
-
-    this.oscLeft.frequency.cancelScheduledValues(now);
-    this.oscRight.frequency.cancelScheduledValues(now);
-
-    this.oscLeft.frequency.setValueAtTime(this.oscLeft.frequency.value, now);
-    this.oscRight.frequency.setValueAtTime(this.oscRight.frequency.value, now);
+    const { leftHz: leftTarget, rightHz: rightTarget } = this._frequencyPair(target);
 
     this.oscLeft.frequency.linearRampToValueAtTime(leftTarget, now + duration);
     this.oscRight.frequency.linearRampToValueAtTime(rightTarget, now + duration);
+
+    this._beatAutomation = {
+      startTime: now,
+      endTime: now + duration,
+      startBeat,
+      targetBeat: target,
+    };
+
+    return true;
   }
 
   _getTargetToneGain() {
-    const base = this._beatVolume;
-    return this._binaural ? base : (base * AUDIO.MONAURAL_COMP);
+    return this._binaural ? this._beatVolume : (this._beatVolume * AUDIO.MONAURAL_COMP);
+  }
+
+  _frequencyPair(beat = this._beatHz) {
+    const effectiveBeat = this._binaural ? Number(beat) : 0;
+    const half = effectiveBeat * 0.5;
+    return {
+      leftHz: Math.max(0.1, this._carrierTone - half),
+      rightHz: Math.max(0.1, this._carrierTone + half),
+    };
   }
 
   _applyRouting(force = false) {
@@ -306,12 +428,11 @@ export class AudioEngine {
         this.oscLeft.connect(this.merger, 0, 0);
         this.oscRight.connect(this.merger, 0, 1);
       } else {
-        // monaural: both oscillators feed the same bus (they will be set to the same carrier frequency)
         this.oscLeft.connect(this.toneGain);
         this.oscRight.connect(this.toneGain);
       }
-    } catch (e) {
-      if (force) throw e;
+    } catch (error) {
+      if (force) throw error;
     }
   }
 
@@ -319,22 +440,18 @@ export class AudioEngine {
     if (!this.oscLeft || !this.oscRight || !this.ctx) return;
     try {
       const now = this.ctx.currentTime;
-      const carrier = this._carrierTone;
-      const beat = this._beatHz;
+      const { leftHz, rightHz } = this._frequencyPair();
 
-      // If binaural is off, keep both oscillators on carrier (no beat).
-      const effectiveBeat = this._binaural ? beat : 0;
-
-      // Symmetric binaural pair around carrier:
-      // L = carrier - beat/2, R = carrier + beat/2
-      const half = effectiveBeat * 0.5;
-      const leftHz = Math.max(0.1, carrier - half);
-      const rightHz = Math.max(0.1, carrier + half);
-
-      this.oscLeft.frequency.setTargetAtTime(leftHz, now, ramp);
-      this.oscRight.frequency.setTargetAtTime(rightHz, now, ramp);
-    } catch (e) {
-      if (force) throw e;
+      for (const [param, value] of [
+        [this.oscLeft.frequency, leftHz],
+        [this.oscRight.frequency, rightHz],
+      ]) {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(param.value, now);
+        param.setTargetAtTime(value, now, ramp);
+      }
+    } catch (error) {
+      if (force) throw error;
     }
   }
 }
