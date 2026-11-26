@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://1981-teck.github.io/NeuroDrift/sitemap.xml
